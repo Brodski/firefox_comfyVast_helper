@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Image Tray</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Image Tray</h1>
+        <p>Drag a row onto the page.</p>
+      </div>
+      <label id="add" for="picker">Add images</label>
+    </header>
+
+    <p id="toast" class="toast" role="status" hidden></p>
+
+    <ul id="list" aria-label="Saved images"></ul>
+    <p id="empty" class="empty">
+      No images yet. Add the ones you keep dropping into the same app. They stay in the tray.
+    </p>
+
+    <footer>
+      <p>
+        Drop a row on the upload area. The page shows “Drop to upload” while you drag. The tray
+        keeps a saved copy, so the images stay after the sidebar closes. Your original file stays
+        where it is. The image is read when you drop it.
+      </p>
+    </footer>
+
+    <div id="ghost" class="drag-ghost" aria-hidden="true"></div>
+    <input id="picker" type="file" accept="image/*" multiple />
+    <script src="db.js"></script>
+    <script src="sidepanel.js"></script>
+  </body>
+</html>
