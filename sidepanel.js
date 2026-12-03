@@ -5,7 +5,9 @@ const list = document.querySelector("#list");
 const empty = document.querySelector("#empty");
 const ghost = document.querySelector("#ghost");
 
-// Metadata only. The saved copy lives in IndexedDB and is read when a row is dropped.
+// Metadata only. The saved copy and a small preview live in IndexedDB. The full copy is read on drop.
+/** @type {Map<string, string>} */
+const thumbUrls = new Map();
 /** @type {Array<{id: string, name: string, type: string, size: number, lastModified: number, addedAt: number}>} */
 let entries = [];
 
@@ -19,18 +21,6 @@ function showToast(message, sticky = false) {
   toastTimer = setTimeout(() => {
     toast.hidden = true;
   }, 4000);
-}
-
-function formatBytes(bytes) {
-  const units = ["B", "KB", "MB", "GB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  const digits = unit === 0 || value >= 10 ? 0 : 1;
-  return `${value.toFixed(digits)} ${units[unit]}`;
 }
 
 function fileKey(file) {
@@ -66,33 +56,51 @@ function applyState(row, entry) {
   const nameEl = row.querySelector(".name");
   nameEl.textContent = name;
   nameEl.title = name;
-  const meta = row.querySelector(".meta");
-  meta.textContent = `${formatBytes(entry.size)} · Ready to drag`;
-  meta.className = "meta ready";
+  fillPreview(row.querySelector(".preview"), entry.id);
   row.draggable = true;
   row.setAttribute("aria-label", `Drag ${name}`);
   row.querySelector(".remove").setAttribute(
     "aria-label",
     `Remove ${name} from the tray. The original file stays on disk.`,
   );
+  const index = entries.findIndex((item) => item.id === entry.id);
+  const up = row.querySelector(".nudge-up");
+  const down = row.querySelector(".nudge-down");
+  up.disabled = index <= 0;
+  down.disabled = index < 0 || index >= entries.length - 1;
+  up.setAttribute("aria-label", `Move ${name} up`);
+  down.setAttribute("aria-label", `Move ${name} down`);
 }
 
 function buildRow(entry) {
   const row = document.createElement("li");
   row.className = "row";
   row.dataset.id = entry.id;
-  row.append(glyph());
+  row.append(previewBox(entry.id));
 
   const name = document.createElement("p");
   name.className = "name";
   row.append(name);
 
-  const meta = document.createElement("p");
-  meta.className = "meta";
-  row.append(meta);
-
   const actions = document.createElement("div");
   actions.className = "actions";
+
+  const nudge = document.createElement("div");
+  nudge.className = "nudge";
+  const up = document.createElement("button");
+  up.type = "button";
+  up.className = "nudge-up";
+  up.textContent = "↑";
+  const down = document.createElement("button");
+  down.type = "button";
+  down.className = "nudge-down";
+  down.textContent = "↓";
+  for (const button of [up, down]) {
+    button.addEventListener("pointerdown", (event) => event.stopPropagation());
+  }
+  up.addEventListener("click", () => moveEntry(entry.id, -1));
+  down.addEventListener("click", () => moveEntry(entry.id, 1));
+  nudge.append(up, down);
 
   const remove = document.createElement("button");
   remove.type = "button";
@@ -102,7 +110,7 @@ function buildRow(entry) {
   remove.addEventListener("pointerdown", (event) => event.stopPropagation());
   remove.addEventListener("click", () => deleteEntry(entry.id));
 
-  actions.append(remove);
+  actions.append(nudge, remove);
   row.append(actions);
 
   let dragStarted = false;
@@ -163,6 +171,30 @@ function onDragStart(event, entry) {
   event.currentTarget.setAttribute("aria-grabbed", "true");
 }
 
+let moving = false;
+
+async function moveEntry(id, direction) {
+  if (moving) return;
+  const index = entries.findIndex((entry) => entry.id === id);
+  const next = index + direction;
+  if (index < 0 || next < 0 || next >= entries.length) return;
+  const reordered = entries.slice();
+  const [moved] = reordered.splice(index, 1);
+  reordered.splice(next, 0, moved);
+  const stamped = reordered.map((entry, order) => ({ ...entry, order }));
+  moving = true;
+  try {
+    await imageTrayDb.saveOrder(stamped);
+  } catch {
+    showToast("Couldn't save the new order.");
+    return;
+  } finally {
+    moving = false;
+  }
+  entries = stamped;
+  render();
+}
+
 async function deleteEntry(id) {
   try {
     await imageTrayDb.removeImage(id);
@@ -170,6 +202,9 @@ async function deleteEntry(id) {
     showToast("Couldn't remove that image.");
     return;
   }
+  const thumbUrl = thumbUrls.get(id);
+  if (thumbUrl) URL.revokeObjectURL(thumbUrl);
+  thumbUrls.delete(id);
   entries = entries.filter((entry) => entry.id !== id);
   render();
 }
@@ -178,6 +213,9 @@ async function addFiles(fileList) {
   const known = new Set(entries.map((entry) => fileKey(entry)));
   let added = 0;
   let failed = false;
+  const useOrder = entries.some((entry) => Number.isFinite(entry.order));
+  let nextOrder =
+    entries.reduce((max, entry) => Math.max(max, Number.isFinite(entry.order) ? entry.order : -1), -1) + 1;
   addLabel.style.pointerEvents = "none";
   try {
     for (const file of fileList) {
@@ -194,8 +232,16 @@ async function addFiles(fileList) {
         lastModified: file.lastModified,
         addedAt: Date.now(),
       };
+      if (useOrder) entry.order = nextOrder++;
       try {
         await imageTrayDb.addImage(entry, file);
+        try {
+          const thumb = await makeThumbnail(file);
+          await imageTrayDb.putThumbnail(entry.id, thumb);
+          rememberThumb(entry.id, thumb);
+        } catch {
+          // The image is saved. The row keeps the picture icon if a preview cannot be made.
+        }
       } catch (error) {
         failed = true;
         const quota = error?.name === "QuotaExceededError" || error?.name === "NS_ERROR_DOM_QUOTA_REACHED";
@@ -225,6 +271,54 @@ picker.addEventListener("change", () => {
   const chosen = [...picker.files];
   picker.value = "";
   addFiles(chosen);
+});
+
+const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "tif", "tiff", "svg"]);
+
+function isImageFile(file) {
+  if (file.type.startsWith("image/")) return true;
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  return IMAGE_EXT.has(ext);
+}
+
+function isExternalFileDrag(event) {
+  const types = [...(event.dataTransfer?.types || [])];
+  return types.includes("Files") || types.includes("application/x-moz-file");
+}
+
+let fileDragDepth = 0;
+
+document.addEventListener("dragenter", (event) => {
+  if (!isExternalFileDrag(event)) return;
+  event.preventDefault();
+  fileDragDepth += 1;
+  document.body.classList.add("file-drop");
+});
+
+document.addEventListener("dragover", (event) => {
+  if (!isExternalFileDrag(event)) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+});
+
+document.addEventListener("dragleave", (event) => {
+  if (!isExternalFileDrag(event)) return;
+  fileDragDepth = Math.max(0, fileDragDepth - 1);
+  if (fileDragDepth === 0) document.body.classList.remove("file-drop");
+});
+
+document.addEventListener("drop", (event) => {
+  const external = isExternalFileDrag(event);
+  fileDragDepth = 0;
+  document.body.classList.remove("file-drop");
+  if (!external) return;
+  event.preventDefault();
+  const images = [...event.dataTransfer.files].filter((file) => file instanceof File && isImageFile(file));
+  if (images.length === 0) {
+    showToast("Drop image files.");
+    return;
+  }
+  addFiles(images);
 });
 
 picker.addEventListener("cancel", () => {
@@ -372,6 +466,98 @@ browser.runtime.onConnect.addListener((port) => {
   });
 });
 
+const THUMB_EDGE = 128;
+
+function previewBox(id) {
+  const box = document.createElement("div");
+  box.className = "preview";
+  fillPreview(box, id);
+  return box;
+}
+
+function fillPreview(box, id) {
+  if (!box) return;
+  const url = thumbUrls.get(id);
+  if (url) {
+    if (box.querySelector("img")?.dataset.thumb === url) return;
+    const img = document.createElement("img");
+    img.alt = "";
+    img.dataset.thumb = url;
+    img.src = url;
+    box.replaceChildren(img);
+    return;
+  }
+  if (box.querySelector(".glyph")) return;
+  box.replaceChildren(glyph());
+}
+
+function rememberThumb(id, blob) {
+  const previous = thumbUrls.get(id);
+  if (previous) URL.revokeObjectURL(previous);
+  thumbUrls.set(id, URL.createObjectURL(blob));
+}
+
+function patchRow(id) {
+  const row = list.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  if (!row) return;
+  fillPreview(row.querySelector(".preview"), id);
+}
+
+function canvasBlob(canvas, type, quality) {
+  return new Promise((resolve) => {
+    canvas.toBlob((result) => resolve(result), type, quality);
+  });
+}
+
+async function makeThumbnail(file) {
+  const bitmap = await createImageBitmap(file, {
+    resizeWidth: THUMB_EDGE,
+    resizeQuality: "low",
+  });
+  try {
+    const long = Math.max(bitmap.width, bitmap.height);
+    const scale = long > THUMB_EDGE ? THUMB_EDGE / long : 1;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Couldn't draw a preview.");
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = (await canvasBlob(canvas, "image/webp", 0.8)) || (await canvasBlob(canvas, "image/jpeg", 0.8));
+    canvas.width = 0;
+    canvas.height = 0;
+    if (!blob) throw new Error("Couldn't save a preview.");
+    return blob;
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function ensureThumbnails() {
+  for (const entry of entries.slice()) {
+    if (thumbUrls.has(entry.id)) continue;
+    let blob = null;
+    try {
+      blob = await imageTrayDb.getThumbnail(entry.id);
+    } catch {
+      continue;
+    }
+    if (!blob) {
+      try {
+        const full = await imageTrayDb.getBlob(entry.id);
+        if (!full) continue;
+        blob = await makeThumbnail(full);
+        await imageTrayDb.putThumbnail(entry.id, blob);
+      } catch {
+        continue;
+      }
+    }
+    if (!entries.some((item) => item.id === entry.id)) continue;
+    rememberThumb(entry.id, blob);
+    patchRow(entry.id);
+  }
+}
+
 async function init() {
   try {
     entries = await imageTrayDb.listImages();
@@ -380,6 +566,7 @@ async function init() {
     return;
   }
   render();
+  void ensureThumbnails();
 }
 
 init();
